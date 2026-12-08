@@ -1212,6 +1212,74 @@ class MeliService {
         return data;
     }
 
+    // Mercado Libre's own photo check (/moderations/pictures/diagnostic):
+    // white background, minimum size, text or logos and watermarks, by
+    // category. Confirmed live that photo problems took down 96 listings in
+    // the owner's account. The cover becomes the first photo that passes as a
+    // cover, and other photos it flags are left out. One call per photo,
+    // without picture_type, answers for both the cover and the rest. A photo
+    // ML couldn't check stays, as ML itself advises.
+    async curatePictures(itemData: any, customToken?: string): Promise<{ payload: any; notes: string[] }> {
+        const pictures: any[] = Array.isArray(itemData?.pictures) ? itemData.pictures.slice(0, 10) : [];
+        if (pictures.length === 0 || !itemData?.category_id) return { payload: itemData, notes: [] };
+
+        type Verdict = { cover: string[]; other: string[] } | null;
+        const diagnose = async (pic: any): Promise<Verdict> => {
+            const ref = pic?.id ? { picture_id: pic.id } : pic?.source ? { picture_url: pic.source } : null;
+            if (!ref) return null;
+            try {
+                const res = await this.fetchWithAuth('/moderations/pictures/diagnostic', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...ref, context: { category_id: itemData.category_id, title: itemData.title } }),
+                }, customToken);
+                if (!res.ok) return null;
+                const diagnostics: any[] = (await res.json())?.diagnostics ?? [];
+                const issues = (type: string) => {
+                    const d = diagnostics.find(x => String(x?.picture_type ?? '').replace(' ', '_') === type);
+                    return d?.action === 'diagnostic' ? (d.detections ?? []).map((x: any) => String(x?.name ?? '')).filter(Boolean) : [];
+                };
+                return { cover: issues('thumbnail'), other: issues('other') };
+            } catch {
+                return null;
+            }
+        };
+        const verdicts = await Promise.all(pictures.map(diagnose));
+        if (verdicts.every(v => v === null)) return { payload: itemData, notes: [] };
+
+        const WHY: Record<string, string> = {
+            white_background: 'fondo no blanco', minimum_size: 'tamaño menor al mínimo',
+            text_logo: 'textos o logos', watermark: 'marca de agua',
+        };
+        const describe = (names: string[]) => [...new Set(names.map(n => WHY[n] ?? n))].join(', ');
+        const notes: string[] = [];
+
+        // Cover: the first photo that passes as one; else the first ML couldn't
+        // check; else the original first photo, flagged.
+        let coverIndex = verdicts.findIndex(v => v !== null && v.cover.length === 0);
+        if (coverIndex === -1) coverIndex = verdicts.findIndex(v => v === null);
+        if (coverIndex === -1) {
+            coverIndex = 0;
+            notes.push(`Portada: ninguna foto pasa como portada (${describe(verdicts[0]?.cover ?? [])}); se dejó la primera.`);
+        } else if (coverIndex > 0) {
+            notes.push(`Portada: se usó la foto ${coverIndex + 1}; la primera tenía ${describe(verdicts[0]?.cover ?? [])}.`);
+        }
+
+        const kept: any[] = [pictures[coverIndex]];
+        const droppedIssues: string[] = [];
+        pictures.forEach((pic, i) => {
+            if (i === coverIndex) return;
+            const v = verdicts[i];
+            if (v && v.other.length > 0) droppedIssues.push(...v.other);
+            else kept.push(pic);
+        });
+        const droppedCount = pictures.length - kept.length;
+        if (droppedCount > 0) {
+            notes.push(`Fotos: se ${droppedCount === 1 ? 'quitó 1' : `quitaron ${droppedCount}`} por ${describe(droppedIssues)}.`);
+        }
+        return { payload: { ...itemData, pictures: kept }, notes };
+    }
+
     // ML rejects some categories' listings for reasons that have a known, safe
     // fallback — retry once with an adjusted payload instead of failing the
     // whole publish. Shared by every call site that publishes an item
@@ -1262,6 +1330,9 @@ class MeliService {
                 }
             }
         }
+
+        const curated = await this.curatePictures(payload, customToken);
+        payload = curated.payload;
 
         let result = await this.publishItem(payload, isDraft, customToken);
 
@@ -1356,6 +1427,7 @@ class MeliService {
             result.repairedAttributes = payload.attributes;
             result.attributeRepairs = repairs;
         }
+        if (curated.notes.length > 0) result.pictureNotes = curated.notes;
         if (repairedTitle) result.repairedTitle = repairedTitle;
         if (result.error && unresolved.length > 0 && hasRepairableCauses(result.cause)) {
             result.cause = [
