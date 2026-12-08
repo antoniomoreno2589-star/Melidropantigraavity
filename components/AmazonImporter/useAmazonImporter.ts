@@ -5,7 +5,31 @@ import { meliService } from '../../services/meliService';
 import { api } from '../../services/api';
 import { supabase } from '../../services/supabase';
 import { publishBlocklist } from '../../services/publishBlocklist';
+import { fitToWords } from '../../services/attributeRepair';
 import { Step, Marketplace, ListingType, LoadedProduct } from './types';
+
+// Amazon's variation attributes, in the order a buyer tells variants apart.
+const VARIANT_KEYS = ['color', 'size', 'style', 'pattern', 'material', 'flavor', 'scent', 'item_package_quantity', 'number_of_items'];
+// Amazon USA gives them in English; the title is in Spanish.
+const VARIANT_ES: Record<string, string> = {
+    black: 'Negro', white: 'Blanco', red: 'Rojo', blue: 'Azul', navy: 'Azul marino', 'navy blue': 'Azul marino',
+    green: 'Verde', gray: 'Gris', grey: 'Gris', pink: 'Rosa', purple: 'Morado', yellow: 'Amarillo', orange: 'Naranja',
+    brown: 'Café', beige: 'Beige', silver: 'Plateado', gold: 'Dorado', 'rose gold': 'Oro rosa', clear: 'Transparente',
+    multicolor: 'Multicolor', 'multi-color': 'Multicolor', small: 'Chico', medium: 'Mediano', large: 'Grande',
+    'x-large': 'Extra grande', 'extra large': 'Extra grande', 'one size': 'Talla única',
+};
+
+// One variation of a product, ready for its title ("Negro", "Grande", "2 piezas").
+function variantValue(attributes: any, key: string): string | null {
+    const raw = attributes?.[key]?.[0]?.value;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+    const text = String(raw).trim();
+    if (key === 'item_package_quantity' || key === 'number_of_items') return Number(text) > 1 ? `${text} piezas` : null;
+    const value = VARIANT_ES[text.toLowerCase()] ?? text;
+    return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+const normTitle = (t: string) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
 // Sanitizes a raw attribute value against ML's own attribute definition (value_type +
 // allowed_units + default_unit, from /categories/{id}/attributes). Shared by
@@ -235,6 +259,9 @@ export function useAmazonImporter() {
     // ── Step 3: AI Processing ──────────────────────────────────────────
     const [processedProducts, setProcessedProducts] = useState<ProcessedProduct[]>([]);
     const [editedTitles, setEditedTitles] = useState<Record<string, string>>({});
+    // Per ASIN: the variation added to its title so it isn't a duplicate, or a
+    // warning when none could be found (see handleProcessWithAI).
+    const [titleNotes, setTitleNotes] = useState<Record<string, { added: boolean; text: string }>>({});
     const [selectedCategories, setSelectedCategories] = useState<Record<string, { id: string; name: string }>>({});
     const [mlCategorySearchResults, setMlCategorySearchResults] = useState<Record<string, any[]>>({});
     const [processingStage, setProcessingStage] = useState('');
@@ -624,6 +651,55 @@ export function useAmazonImporter() {
             finalTitle = finalTitle.charAt(0).toUpperCase() + finalTitle.slice(1);
             editedTitlesMap[processed.asin] = finalTitle;
         }
+
+        // Different ASINs under one title are colors/sizes of one product, which
+        // ML takes down as duplicates ("era igual a otra de tus opciones de
+        // venta" — confirmed live on the owner's account). Each one gets the
+        // variation that tells it apart, from its Amazon data, at the end of its
+        // title. The account's listings already published with that title count.
+        const notes: Record<string, { added: boolean; text: string }> = {};
+        try {
+            const groups = new Map<string, string[]>();
+            for (const [asin, title] of Object.entries(editedTitlesMap)) {
+                const key = normTitle(title);
+                groups.set(key, [...(groups.get(key) ?? []), asin]);
+            }
+            const published = new Map<string, Set<string>>();
+            const { data: { user } } = await supabase.auth.getUser();
+            const titles = [...new Set(Object.values(editedTitlesMap))];
+            for (let i = 0; user && i < titles.length; i += 50) {
+                const { data } = await supabase.from('products').select('title, sku')
+                    .eq('user_id', user.id).not('meli_id', 'is', null).in('title', titles.slice(i, i + 50));
+                for (const row of data ?? []) {
+                    const key = normTitle(row.title ?? '');
+                    published.set(key, (published.get(key) ?? new Set()).add(row.sku ?? ''));
+                }
+            }
+            for (const [key, asins] of groups) {
+                const others = [...(published.get(key) ?? [])].filter(sku => !asins.includes(sku));
+                if (asins.length < 2 && others.length === 0) continue;
+                const attrsOf = (asin: string) => validProducts.find(p => p.asin === asin)?.attributes;
+                // The first variation that sets them apart; with only published
+                // listings to tell apart from, the first one this product has.
+                const variantKey = VARIANT_KEYS.find(k => {
+                    const values = asins.map(a => variantValue(attrsOf(a), k));
+                    return values.every(Boolean) && new Set(values).size === asins.length;
+                }) ?? (asins.length === 1 ? VARIANT_KEYS.find(k => variantValue(attrsOf(asins[0]), k)) : undefined);
+                for (const asin of asins) {
+                    const value = variantKey ? variantValue(attrsOf(asin), variantKey) : null;
+                    const title = editedTitlesMap[asin];
+                    if (value && !normTitle(title).includes(normTitle(value))) {
+                        editedTitlesMap[asin] = `${fitToWords(title, 60 - value.length - 1)} ${value}`;
+                        notes[asin] = { added: true, text: `Se agregó "${value}" al título: hay otro producto con el mismo título.` };
+                    } else if (!value) {
+                        notes[asin] = { added: false, text: 'Mismo título que otro producto: agrega su color o talla para que Mercado Libre no lo tome como duplicado.' };
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('[Melidrop] duplicate-title check failed:', e);
+        }
+        setTitleNotes(prev => ({ ...prev, ...notes }));
 
         setEditedTitles(prev => ({ ...prev, ...editedTitlesMap }));
         setProcessedProducts(finalResults);
@@ -1709,6 +1785,7 @@ Compra con confianza, estamos comprometidos en ofrecerte productos de excelente 
         // Step 3
         processedProducts,
         editedTitles, setEditedTitles,
+        titleNotes,
         selectedCategories, setSelectedCategories,
         mlCategorySearchResults,
         processingStage,
