@@ -762,6 +762,15 @@ export function useAmazonImporter() {
                 nextResults[product.asin] = { error: `Ya publicado en tu cuenta (ID: ${dupCheck.existingItem?.id})` };
             }
 
+            // Vehicle parts are skipped: ML takes them down unless the listing
+            // lists the vehicles they fit (meliService.vehiclePartsCategory).
+            const vehicle = catId ? await meliService.vehiclePartsCategory(catId) : null;
+            if (vehicle?.required) {
+                nextValidations[product.asin].isSkipped = true;
+                nextStatus[product.asin] = 'error';
+                nextResults[product.asin] = { error: `Refacción de vehículo (${vehicle.name}): se omite porque Mercado Libre exige indicar los vehículos compatibles. Si no es una refacción, cambia la categoría.` };
+            }
+
             if (catId) {
                 const attrs = await meliService.getCategoryAttributes(catId);
                 const relevant = pickRelevantAttributes(attrs, 40);
