@@ -1595,15 +1595,22 @@ class MeliService {
         try {
             // Search all items (no status filter) — a freshly published item may be
             // 'under_review' or 'inactive' and wouldn't appear in active/paused only.
-            const response = await this.fetchWithAuth(`/users/${userId}/items/search?seller_custom_field=${asin}&limit=5`, {}, opts?.token);
+            // seller_sku is the filter ML honors (it matches seller_custom_field
+            // and the SELLER_SKU attribute). Confirmed live that the
+            // seller_custom_field filter used before is silently ignored: on the
+            // test account every search returned the same first items of its
+            // 3,715, so a repeated ASIN was only caught by luck.
+            const response = await this.fetchWithAuth(`/users/${userId}/items/search?seller_sku=${encodeURIComponent(asin)}&limit=5`, {}, opts?.token);
             const data = response.ok ? await response.json() : null;
             if (data?.results && data.results.length > 0) {
                 for (const itemId of data.results) {
-                    const itemRes = await this.fetchWithAuth(`/items/${itemId}?attributes=seller_custom_field,status`, {}, opts?.token);
+                    const itemRes = await this.fetchWithAuth(`/items/${itemId}?attributes=seller_custom_field,status,attributes`, {}, opts?.token);
                     if (!itemRes.ok) continue;
                     const itemData = await itemRes.json();
+                    const sku = itemData.seller_custom_field
+                        ?? (itemData.attributes ?? []).find((a: any) => a?.id === 'SELLER_SKU')?.value_name;
                     // Consider any non-closed item as a duplicate
-                    if (itemData.seller_custom_field === asin && itemData.status !== 'closed') {
+                    if (String(sku ?? '').toUpperCase() === asin.toUpperCase() && itemData.status !== 'closed') {
                         console.log(`[Melidrop] Duplicate found: ${asin} → ${itemId} (status: ${itemData.status})`);
                         return { isDuplicate: true, existingItem: { id: itemId, status: itemData.status } };
                     }
