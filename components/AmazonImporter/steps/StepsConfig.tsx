@@ -313,7 +313,7 @@ export const Step3AI: React.FC<Props> = ({
     processingStartedAt, lastRunDurationMs,
     aiCreditsExhausted,
     processedProducts,
-    editedTitles, setEditedTitles,
+    editedTitles, setEditedTitles, titleNotes,
     selectedCategories, setSelectedCategories,
     mlCategorySearchResults,
     handleLoadAttributes,
@@ -414,6 +414,11 @@ export const Step3AI: React.FC<Props> = ({
                                 </span>
                             </div>
                             <p className="text-[10px] text-slate-400 mt-1">Original: {processed.originalTitle.substring(0, 80)}...</p>
+                            {titleNotes[processed.asin] && (
+                                <p className={`text-[10px] font-bold mt-1 ${titleNotes[processed.asin].added ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                                    {titleNotes[processed.asin].text}
+                                </p>
+                            )}
                         </div>
 
                         {/* Category */}

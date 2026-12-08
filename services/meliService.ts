@@ -1483,9 +1483,8 @@ class MeliService {
             // Search all items (no status filter) — a freshly published item may be
             // 'under_review' or 'inactive' and wouldn't appear in active/paused only.
             const response = await this.fetchWithAuth(`/users/${userId}/items/search?seller_custom_field=${asin}&limit=5`, {}, opts?.token);
-            if (!response.ok) return { isDuplicate: false };
-            const data = await response.json();
-            if (data.results && data.results.length > 0) {
+            const data = response.ok ? await response.json() : null;
+            if (data?.results && data.results.length > 0) {
                 for (const itemId of data.results) {
                     const itemRes = await this.fetchWithAuth(`/items/${itemId}?attributes=seller_custom_field,status`, {}, opts?.token);
                     if (!itemRes.ok) continue;
@@ -1497,10 +1496,37 @@ class MeliService {
                     }
                 }
             }
-            return { isDuplicate: false };
         } catch (e) {
-            return { isDuplicate: false };
+            console.warn(`[Melidrop] checkDuplicate: ML search failed for ${asin}`, e);
         }
+        // The real account only: Melidrop's own record of its listings, by
+        // ASIN. Confirmed live that ML's search above can miss one — 35 of the
+        // 40 listings ML took down as duplicates in the owner's account were
+        // the same ASIN published twice. A listing ML has since closed or
+        // deleted doesn't count; one ML can't confirm does.
+        if (!opts && /^[A-Z0-9]{10}$/i.test(asin)) {
+            try {
+                const { data: { user } } = await supabase.auth.getUser();
+                const { data: rows } = user
+                    ? await supabase.from('products').select('meli_id')
+                        .eq('user_id', user.id).not('meli_id', 'is', null)
+                        .or(`sku.eq.${asin},asin.eq.${asin}`).limit(5)
+                    : { data: [] as { meli_id: string }[] };
+                for (const row of rows ?? []) {
+                    const res = await this.fetchWithAuth(`/items/${row.meli_id}?attributes=id,status,sub_status`);
+                    if (res.status === 404) continue;
+                    const item = res.ok ? await res.json() : null;
+                    const gone = item && (item.status === 'closed' || (Array.isArray(item.sub_status) && item.sub_status.includes('deleted')));
+                    if (!gone) {
+                        console.log(`[Melidrop] Duplicate found in Melidrop's catalog: ${asin} → ${row.meli_id} (status: ${item?.status ?? 'unconfirmed'})`);
+                        return { isDuplicate: true, existingItem: { id: row.meli_id, status: item?.status ?? 'sin confirmar' } };
+                    }
+                }
+            } catch (e) {
+                console.warn(`[Melidrop] checkDuplicate: catalog check failed for ${asin}`, e);
+            }
+        }
+        return { isDuplicate: false };
     }
 
     async getUserInfoByToken(token: string): Promise<{ id: number; nickname?: string; email?: string } | null> {
