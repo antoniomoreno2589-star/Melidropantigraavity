@@ -735,9 +735,11 @@ export const TestProductsPage = () => {
 
             await trackPublishedProduct(product, result, itemPayload, descriptionText);
 
-            const repaired = result.attributeRepairs?.length
+            const repaired = (result.attributeRepairs?.length
                 ? `\n\nAtributos completados automáticamente:\n• ${result.attributeRepairs.join('\n• ')}`
-                : '';
+                : '') + (result.pictureNotes?.length
+                ? `\n\nFotos revisadas con Mercado Libre:\n• ${result.pictureNotes.join('\n• ')}`
+                : '');
             alert(`✅ Producto publicado exitosamente.\nID: ${result.id}\nVer: ${result.permalink || 'En tu panel de MercadoLibre'}${repaired}`);
         } catch (err: any) {
             console.error("Error publishing to real account:", err);
