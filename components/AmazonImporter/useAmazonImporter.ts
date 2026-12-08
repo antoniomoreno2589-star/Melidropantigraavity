@@ -523,9 +523,25 @@ export function useAmazonImporter() {
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 try {
                     const processed = await aiImporterService.processProduct(product, marketplace, [], cleanImages);
-                    const mlPredictions = await meliService.predictCategory(
-                        processed.categorySuggestion.search_term, marketplace
-                    );
+                    // Mercado Libre's own predictor, fed the listing's real title.
+                    // Confirmed live: the AI's short search term loses what the
+                    // product is ("Mesa para tocadiscos" → Tocadiscos, "Bundle 9
+                    // sobres" → sobres de papelería, "Camión de bomberos juguete" →
+                    // uniformes de bombero). Of 20 listings ML took down for a
+                    // wrong category, the full title gave a different category for
+                    // 18. The AI's term now only adds options after the title's.
+                    const searchTerm = processed.categorySuggestion?.search_term?.trim();
+                    const [byTitle, byTerm] = await Promise.all([
+                        meliService.predictCategory(processed.optimizedTitle || product.title, marketplace),
+                        searchTerm ? meliService.predictCategory(searchTerm, marketplace) : Promise.resolve([]),
+                    ]);
+                    const seenCategories = new Set<string>();
+                    const mlPredictions = [...byTitle, ...byTerm].filter((p: any) => {
+                        const id = p?.category_id || p?.id;
+                        if (!id || seenCategories.has(id)) return false;
+                        seenCategories.add(id);
+                        return true;
+                    });
 
                     // Deduplicate images by Amazon image ID (between /images/I/ and first .)
                     const seenImageIds = new Set<string>();
