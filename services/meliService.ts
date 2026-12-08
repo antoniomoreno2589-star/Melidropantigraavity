@@ -1212,6 +1212,41 @@ class MeliService {
         return data;
     }
 
+    // Vehicle parts, which Mercado Libre takes down unless the listing says
+    // which vehicles they fit. Confirmed live: the 17 listings it took down
+    // for "No indica los vehículos compatibles" in the owner's account were
+    // all in MLM-VEHICLE_* domains (engine mounts, fog lights, door locks…).
+    // The category's own catalog domain says so; its path catches parts trees
+    // under another domain. null when ML doesn't answer: nothing is skipped.
+    private categoryInfo = new Map<string, Promise<{ name: string; domain: string; path: string[] } | null>>();
+    async vehiclePartsCategory(categoryId: string, customToken?: string): Promise<{ required: boolean; name: string; domain: string } | null> {
+        if (!categoryId) return null;
+        if (!this.categoryInfo.has(categoryId)) {
+            this.categoryInfo.set(categoryId, (async () => {
+                try {
+                    const res = await this.fetchWithAuth(`/categories/${categoryId}`, {}, customToken);
+                    if (!res.ok) return null;
+                    const data = await res.json();
+                    return {
+                        name: String(data?.name ?? categoryId),
+                        domain: String(data?.settings?.catalog_domain ?? ''),
+                        path: (data?.path_from_root ?? []).map((p: any) => String(p?.name ?? '')),
+                    };
+                } catch {
+                    return null;
+                }
+            })());
+        }
+        const info = await this.categoryInfo.get(categoryId)!;
+        if (!info) {
+            this.categoryInfo.delete(categoryId);
+            return null;
+        }
+        const required = /^[A-Z]{3}-VEHICLE_/.test(info.domain)
+            || (info.path[0] === 'Accesorios para Vehículos' && info.path.some(n => /^Refacciones/i.test(n)));
+        return { required, name: info.name, domain: info.domain };
+    }
+
     // Mercado Libre's own photo check (/moderations/pictures/diagnostic):
     // white background, minimum size, text or logos and watermarks, by
     // category. Confirmed live that photo problems took down 96 listings in
@@ -1300,6 +1335,12 @@ class MeliService {
         }
         if (blocked) {
             return { error: `No se publicó: ${publishBlocklist.describe(blocked)} (riesgo de denuncia).`, cause: [], blocked: true };
+        }
+        // Vehicle parts are skipped (the owner's rule): without the vehicles
+        // they fit, ML takes them down.
+        const vehicle = itemData?.category_id ? await this.vehiclePartsCategory(itemData.category_id, customToken) : null;
+        if (vehicle?.required) {
+            return { error: `No se publicó: es una refacción de vehículo (${vehicle.name}) y Mercado Libre exige indicar los vehículos compatibles.`, cause: [], blocked: true };
         }
 
         let payload = itemData;
